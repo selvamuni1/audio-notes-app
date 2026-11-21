@@ -146,6 +146,9 @@ Java_com_selvam_audionotes_whisper_WhisperLib_transcribePcmFile(
     params.print_timestamps = false;
     params.no_timestamps = false;
     params.suppress_blank = true;
+    // Don't feed previous text back into the decoder: this is the main cause of
+    // whisper getting stuck repeating the same sentence for minutes.
+    params.no_context = true;
     params.suppress_nst = true;
     params.initial_prompt = prompt.empty() ? nullptr : prompt.c_str();
 

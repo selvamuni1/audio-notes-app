@@ -220,7 +220,8 @@ object NotesMaker {
     }
 
     private fun keySentences(p: Part, n: Int): List<String> {
-        val sentences = splitSentences(p)
+        val seen = HashSet<String>()
+        val sentences = splitSentences(p).filter { seen.add(it.lowercase().replace(Regex("[^\\p{L}\\p{M}\\p{N}]+"), " ").trim()) }
         if (sentences.size <= n) return sentences
         val tokenize = { s: String ->
             s.lowercase().split(Regex("[^\\p{L}\\p{M}\\p{N}]+")).filter { it.length >= 3 && it !in stopWords }

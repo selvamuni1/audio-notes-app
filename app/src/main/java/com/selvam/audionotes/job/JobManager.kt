@@ -123,7 +123,7 @@ object JobManager {
                     WhisperLib.segmentEndMs(ctx, i),
                     String(WhisperLib.segmentText(ctx, i), Charsets.UTF_8).trim(),
                 )
-            }.filter { it.text.isNotBlank() && !isNoise(it.text) }
+            }.filter { it.text.isNotBlank() && !isNoise(it.text) }.let { dropRepeats(it) }
             val detected = WhisperLib.detectedLanguage(ctx).ifBlank { req.language }
             WhisperLib.freeContext(ctx)
             ctx = 0L
@@ -175,6 +175,32 @@ object JobManager {
             if (ctx != 0L) WhisperLib.freeContext(ctx)
             pcm.delete()
         }
+    }
+
+    private fun norm(t: String) = t.lowercase().replace(Regex("[^\\p{L}\\p{M}\\p{N}]+"), " ").trim()
+
+    /** Removes the "same sentence again and again" loops whisper can fall into. */
+    private fun dropRepeats(segments: List<Segment>): List<Segment> {
+        val out = mutableListOf<Segment>()
+        val recent = ArrayDeque<String>()
+        for (s in segments) {
+            // also collapse repeats inside one segment ("abc. abc. abc.")
+            val parts = s.text.split(Regex("(?<=[.!?।])\\s+"))
+            val kept = mutableListOf<String>()
+            for (p in parts) {
+                val n = norm(p)
+                if (n.isEmpty()) continue
+                if (kept.any { norm(it) == n }) continue
+                kept += p.trim()
+            }
+            val text = kept.joinToString(" ")
+            val key = norm(text)
+            if (key.isEmpty() || key in recent) continue
+            out += s.copy(text = text)
+            recent.addLast(key)
+            if (recent.size > 6) recent.removeFirst()
+        }
+        return out
     }
 
     /** whisper sometimes outputs things like "[Music]" or "(applause)" for non-speech. */
