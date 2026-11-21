@@ -12,6 +12,7 @@ import com.google.mlkit.genai.summarization.SummarizerOptions
 import com.selvam.audionotes.data.NoteSection
 import com.selvam.audionotes.data.Segment
 import com.selvam.audionotes.data.formatClock
+import java.util.concurrent.TimeUnit
 import kotlin.math.sqrt
 
 /**
@@ -33,6 +34,7 @@ object NotesMaker {
         context: Context,
         segments: List<Segment>,
         isEnglish: Boolean,
+        isCancelled: () -> Boolean = { false },
         onStatus: (String) -> Unit,
     ): Result {
         val parts = splitIntoParts(segments)
@@ -40,7 +42,7 @@ object NotesMaker {
 
         if (isEnglish) {
             try {
-                val gemini = tryGemini(context, parts, onStatus)
+                val gemini = tryGemini(context, parts, onStatus, isCancelled)
                 if (gemini != null) return Result(gemini, ENGINE_GEMINI)
             } catch (e: Throwable) {
                 Log.w(TAG, "Gemini Nano notes failed, using basic notes", e)
@@ -80,52 +82,109 @@ object NotesMaker {
 
     // ---------------- Gemini Nano ----------------
 
-    private fun tryGemini(context: Context, parts: List<Part>, onStatus: (String) -> Unit): List<NoteSection>? {
-        val options = SummarizerOptions.builder(context)
+    @Volatile private var downloadStarted = false
+    @Volatile var geminiDownloadInfo: String = ""
+        private set
+
+    private fun newSummarizer(context: Context): Summarizer = Summarization.getClient(
+        SummarizerOptions.builder(context)
             .setInputType(SummarizerOptions.InputType.ARTICLE)
             .setOutputType(SummarizerOptions.OutputType.THREE_BULLETS)
             .setLanguage(SummarizerOptions.Language.ENGLISH)
             .build()
-        val summarizer: Summarizer = Summarization.getClient(options)
+    )
+
+    /** Human-readable Gemini Nano status for Settings. Background thread only. */
+    fun geminiStatus(context: Context): String {
+        val sm = newSummarizer(context)
+        return try {
+            when (sm.checkFeatureStatus().get(15, TimeUnit.SECONDS)) {
+                FeatureStatus.AVAILABLE -> "Ready (works offline)"
+                FeatureStatus.DOWNLOADING -> "Downloading in the background… $geminiDownloadInfo".trim()
+                FeatureStatus.DOWNLOADABLE -> "Not downloaded yet"
+                else -> "Not available on this phone — basic notes will be used"
+            }
+        } catch (e: Throwable) {
+            "Not available (${e.javaClass.simpleName}) — basic notes will be used"
+        } finally {
+            sm.close()
+        }
+    }
+
+    /** Starts the one-time Gemini Nano download in the background. Never blocks. */
+    fun startGeminiDownload(context: Context) {
+        if (downloadStarted) return
+        downloadStarted = true
+        val sm = newSummarizer(context.applicationContext)
+        try {
+            sm.downloadFeature(object : DownloadCallback {
+                private var total = 0L
+                override fun onDownloadStarted(bytesToDownload: Long) {
+                    total = bytesToDownload
+                    geminiDownloadInfo = if (total > 0) "(${total / 1_000_000} MB)" else ""
+                }
+                override fun onDownloadFailed(e: GenAiException) {
+                    Log.w(TAG, "Gemini Nano download failed", e)
+                    geminiDownloadInfo = "failed: ${e.message}"
+                    downloadStarted = false
+                    sm.close()
+                }
+                override fun onDownloadProgress(totalBytesDownloaded: Long) {
+                    geminiDownloadInfo = if (total > 0) "${totalBytesDownloaded * 100 / total}%" else "${totalBytesDownloaded / 1_000_000} MB"
+                }
+                override fun onDownloadCompleted() {
+                    geminiDownloadInfo = "done"
+                    sm.close()
+                }
+            })
+        } catch (e: Throwable) {
+            Log.w(TAG, "Could not start Gemini Nano download", e)
+            downloadStarted = false
+            sm.close()
+        }
+    }
+
+    private fun tryGemini(context: Context, parts: List<Part>, onStatus: (String) -> Unit, isCancelled: () -> Boolean): List<NoteSection>? {
+        val summarizer = newSummarizer(context)
         try {
             onStatus("Checking on-device AI…")
-            when (summarizer.checkFeatureStatus().get()) {
-                FeatureStatus.UNAVAILABLE -> return null
+            when (summarizer.checkFeatureStatus().get(15, TimeUnit.SECONDS)) {
+                FeatureStatus.AVAILABLE -> Unit
                 FeatureStatus.DOWNLOADABLE, FeatureStatus.DOWNLOADING -> {
-                    onStatus("Preparing Gemini Nano (one-time download)…")
-                    summarizer.downloadFeature(object : DownloadCallback {
-                        override fun onDownloadStarted(bytesToDownload: Long) {}
-                        override fun onDownloadFailed(e: GenAiException) {
-                            Log.w(TAG, "Gemini Nano download failed", e)
-                        }
-                        override fun onDownloadProgress(totalBytesDownloaded: Long) {}
-                        override fun onDownloadCompleted() {}
-                    }).get()
+                    // Don't make the user wait: download in the background, use basic notes this time.
+                    startGeminiDownload(context)
+                    return null
                 }
-                else -> Unit
+                else -> return null
             }
 
             val sections = mutableListOf<NoteSection>()
             parts.forEachIndexed { i, p ->
+                if (isCancelled()) return if (sections.isEmpty()) null else sections
                 onStatus("Making notes ${i + 1}/${parts.size} with Gemini Nano…")
                 val bullets = if (p.text.length < 450) {
                     listOf(p.text)
                 } else {
-                    val summary = summarizer.runInference(SummarizationRequest.builder(p.text).build()).get().summary
+                    val summary = summarizer.runInference(SummarizationRequest.builder(p.text).build())
+                        .get(120, TimeUnit.SECONDS).summary
                     toBullets(summary)
                 }
                 sections += NoteSection(title(i, parts.size, p), bullets)
             }
 
             // For long audio, add a short overview made from all the part notes.
-            if (sections.size > 1) {
+            if (sections.size > 1 && !isCancelled()) {
                 val joined = sections.flatMap { it.bullets }.joinToString(" ")
                 if (joined.length >= 450) {
                     onStatus("Writing overview…")
-                    val words = joined.split(" ")
-                    val input = words.take(MAX_WORDS_PER_PART).joinToString(" ")
-                    val overview = summarizer.runInference(SummarizationRequest.builder(input).build()).get().summary
-                    sections.add(0, NoteSection("Overview", toBullets(overview)))
+                    val input = joined.split(" ").take(MAX_WORDS_PER_PART).joinToString(" ")
+                    try {
+                        val overview = summarizer.runInference(SummarizationRequest.builder(input).build())
+                            .get(120, TimeUnit.SECONDS).summary
+                        sections.add(0, NoteSection("Overview", toBullets(overview)))
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "overview failed", e)
+                    }
                 }
             }
             return sections

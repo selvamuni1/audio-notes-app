@@ -261,7 +261,9 @@ private fun JobCard(job: JobState) {
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    OutlinedButton(onClick = { JobManager.cancel() }) { Text("Cancel") }
+                    OutlinedButton(onClick = { JobManager.cancel() }) {
+                        Text(if (job.phase == Phase.NOTES) "Skip notes" else "Cancel")
+                    }
                 }
             }
         }
@@ -692,6 +694,8 @@ private fun SettingsScreen(onBack: () -> Unit) {
                 SwitchRow("Make key notes automatically", s.autoNotes) { v -> Settings.update { it.copy(autoNotes = v) } }
             }
             item { HorizontalDivider() }
+            item { GeminiStatusRow() }
+            item { HorizontalDivider() }
             item {
                 val info = remember { try { WhisperLib.systemInfo() } catch (_: Throwable) { "" } }
                 Text(
@@ -726,5 +730,35 @@ private fun SwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Un
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(label, modifier = Modifier.weight(1f))
         Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+@Composable
+private fun GeminiStatusRow() {
+    val context = LocalContext.current
+    var status by remember { mutableStateOf("Checking…") }
+    var refresh by remember { mutableIntStateOf(0) }
+    LaunchedEffect(refresh) {
+        status = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            com.selvam.audionotes.notes.NotesMaker.geminiStatus(context)
+        }
+    }
+    Column {
+        Text("Gemini Nano (smart notes)", style = MaterialTheme.typography.titleMedium)
+        Text(status, style = MaterialTheme.typography.bodyMedium)
+        Text(
+            "Used for English notes. The one-time download happens in the background (Wi-Fi recommended). " +
+                "Until it is ready, basic offline notes are used.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (status.startsWith("Not downloaded")) {
+                TextButton(onClick = {
+                    com.selvam.audionotes.notes.NotesMaker.startGeminiDownload(context)
+                    refresh++
+                }) { Text("Download now") }
+            }
+            TextButton(onClick = { refresh++ }) { Text("Refresh") }
+        }
     }
 }

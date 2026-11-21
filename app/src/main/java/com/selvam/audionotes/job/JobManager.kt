@@ -67,6 +67,7 @@ object JobManager {
         _state.value = JobState(Phase.DECODING, req.title, 0f, "Reading audio…", startedAt = System.currentTimeMillis())
         val pcm = File(context.cacheDir, "job.pcm")
         var ctx = 0L
+        var savedId: String? = null
         try {
             val model = modelById(req.modelId)
             if (!ModelManager.isInstalled(model)) throw IOException("Speech model \"${model.title}\" is not downloaded yet. Open Settings to download it.")
@@ -143,15 +144,18 @@ object JobManager {
             TranscriptStore.save(transcript)
 
             // 4. notes
+            savedId = transcript.id
             if (req.makeNotes && !cancelRequested) {
                 _state.update { it.copy(phase = Phase.NOTES, progress = 0f, status = "Making key notes…") }
                 try {
                     val isEnglish = translate || transcript.language == "en"
-                    val notes = NotesMaker.make(context, segments, isEnglish) { s ->
+                    val notes = NotesMaker.make(context, segments, isEnglish, isCancelled = { cancelRequested }) { s ->
                         _state.update { it.copy(status = s) }
                     }
-                    transcript = transcript.copy(notes = notes.sections, notesEngine = notes.engine)
-                    TranscriptStore.save(transcript)
+                    if (!cancelRequested) {
+                        transcript = transcript.copy(notes = notes.sections, notesEngine = notes.engine)
+                        TranscriptStore.save(transcript)
+                    }
                 } catch (e: Throwable) {
                     // notes are optional; the transcript is already saved
                 }
@@ -161,7 +165,12 @@ object JobManager {
         } catch (e: CancellationException) {
             _state.update { it.copy(phase = Phase.CANCELLED, status = "Cancelled") }
         } catch (e: Throwable) {
-            _state.update { it.copy(phase = Phase.FAILED, status = "Failed", error = e.message ?: e.toString()) }
+            if (savedId != null) {
+                // transcript is safe; only the notes step failed
+                _state.update { it.copy(phase = Phase.DONE, progress = 1f, status = "Done", resultId = savedId) }
+            } else {
+                _state.update { it.copy(phase = Phase.FAILED, status = "Failed", error = e.message ?: e.toString()) }
+            }
         } finally {
             if (ctx != 0L) WhisperLib.freeContext(ctx)
             pcm.delete()
