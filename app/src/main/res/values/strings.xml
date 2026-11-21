@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Audio Notes</string>
+    <string name="share_label">Transcribe with Audio Notes</string>
+</resources>
